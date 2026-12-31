@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Simple Tegra HTE GPIO timestamp driver.
+ * GPIO rising-edge pulse counter with the legacy /dev/hte_clock0 ABI.
  *
  * Creates:
  *
@@ -10,11 +10,8 @@
  *
  *   compatible = "custom,hte-clock";
  *   in-gpios = <&gpio_aon 9 0>;
- *   timestamps = <&hte_aon 9>;
- *   timestamp-names = "external-clock";
- *
- * This driver configures the GPIO IRQ as RISING EDGE and asks HTE
- * to timestamp using HTE_EDGE_NO_SETUP.
+ * The exported event layout remains <QQII> so the existing Goose-Eyes
+ * hteClock.py works unchanged on both AGX and NX systems.
  */
 
 #include <linux/module.h>
@@ -22,7 +19,7 @@
 #include <linux/of.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
-#include <linux/hte.h>
+#include <linux/ktime.h>
 
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
@@ -63,8 +60,6 @@ struct hte_clock_dev {
     struct gpio_desc *in_gpio;
     int irq;
 
-    struct hte_ts_desc desc;
-
     struct miscdevice miscdev;
 
     DECLARE_KFIFO_PTR(fifo, struct hte_clock_event);
@@ -73,22 +68,21 @@ struct hte_clock_dev {
     spinlock_t fifo_lock;
 
     atomic64_t dropped;
-    bool hte_enabled;
+    atomic64_t pulse_count;
 };
 
-static enum hte_return hte_clock_cb(struct hte_ts_data *ts, void *data)
+static irqreturn_t hte_clock_irq(int irq, void *data)
 {
     struct hte_clock_dev *priv = data;
     struct hte_clock_event ev;
     unsigned long flags;
 
-    /*
-     * The GPIO IRQ is configured rising-edge only, so this should
-     * represent a rising-edge timestamp.
-     */
-    ev.timestamp_ns = ts->tsc;
-    ev.sequence = ts->seq;
-    ev.gpio = priv->desc.attr.line_id;
+    if (!gpiod_get_value(priv->in_gpio))
+        return IRQ_HANDLED;
+
+    ev.timestamp_ns = ktime_get_ns();
+    ev.sequence = atomic64_inc_return(&priv->pulse_count);
+    ev.gpio = desc_to_gpio(priv->in_gpio);
     ev.edge = 1;
 
     spin_lock_irqsave(&priv->fifo_lock, flags);
@@ -102,7 +96,7 @@ static enum hte_return hte_clock_cb(struct hte_ts_data *ts, void *data)
 
     wake_up_interruptible(&priv->readq);
 
-    return HTE_CB_HANDLED;
+    return IRQ_HANDLED;
 }
 
 static ssize_t hte_clock_read(struct file *file,
@@ -189,6 +183,7 @@ static int hte_clock_probe(struct platform_device *pdev)
     spin_lock_init(&priv->fifo_lock);
     init_waitqueue_head(&priv->readq);
     atomic64_set(&priv->dropped, 0);
+    atomic64_set(&priv->pulse_count, 0);
 
     ret = kfifo_alloc(&priv->fifo, HTE_CLOCK_FIFO_DEPTH, GFP_KERNEL);
     if (ret) {
@@ -218,70 +213,18 @@ static int hte_clock_probe(struct platform_device *pdev)
     dev_info(dev, "input gpio irq=%d\n", priv->irq);
 
     /*
-     * Configure the GPIO IRQ as rising edge, but do not request an IRQ
-     * handler. HTE will timestamp the edge; this just sets up the edge
-     * type for the GPIO/IRQ path.
+     * Request both hardware transitions, as the GPIO character-device event
+     * path does. The handler only emits/counts a record when the sampled
+     * level is high, preserving the legacy rising-edge-only ABI.
      */
-    ret = irq_set_irq_type(priv->irq, IRQ_TYPE_EDGE_RISING);
+    ret = devm_request_irq(dev, priv->irq, hte_clock_irq,
+                           IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+                           IRQF_NO_SUSPEND,
+                           "hte_clock", priv);
     if (ret) {
-        dev_err(dev, "failed to set gpio irq type rising: %d\n", ret);
+        dev_err(dev, "failed to request GPIO rising-edge IRQ: %d\n", ret);
         goto err_fifo;
     }
-
-    /*
-     * Get HTE descriptor from:
-     *
-     *   timestamps = <&hte_aon 9>;
-     */
-    ret = hte_ts_get(dev, &priv->desc, 0);
-    if (ret) {
-        dev_err(dev, "failed to get HTE timestamp desc: %d\n", ret);
-        goto err_fifo;
-    }
-
-    /*
-     * Initialize HTE line attributes.
-     *
-     * HTE_EDGE_NO_SETUP means the consumer/IRQ path already configured
-     * the edge. We pass the GPIO descriptor as line_data so the provider
-     * can associate the HTE line with the GPIO if required.
-     */
-    ret = hte_init_line_attr(&priv->desc,
-                 priv->desc.attr.line_id,
-                 HTE_EDGE_NO_SETUP,
-                 "external-clock",
-                 priv->in_gpio);
-    if (ret) {
-        dev_err(dev, "failed to init HTE line attr: %d\n", ret);
-        goto err_hte_put;
-    }
-
-    dev_info(dev,
-         "requesting HTE line_id=%u edge_flags=%lu line_data=%px\n",
-         priv->desc.attr.line_id,
-         priv->desc.attr.edge_flags,
-         priv->desc.attr.line_data);
-
-    /*
-     * Request HTE timestamp callback in nanoseconds.
-     */
-    ret = devm_hte_request_ts_ns(dev,
-                     &priv->desc,
-                     hte_clock_cb,
-                     NULL,
-                     priv);
-    if (ret) {
-        dev_err(dev, "failed to request HTE timestamps: %d\n", ret);
-        goto err_hte_put;
-    }
-
-    ret = hte_enable_ts(&priv->desc);
-    if (ret) {
-        dev_err(dev, "failed to enable HTE timestamps: %d\n", ret);
-        goto err_hte_put;
-    }
-
-    priv->hte_enabled = true;
 
     priv->miscdev.minor = MISC_DYNAMIC_MINOR;
     priv->miscdev.name = "hte_clock0";
@@ -291,21 +234,14 @@ static int hte_clock_probe(struct platform_device *pdev)
     ret = misc_register(&priv->miscdev);
     if (ret) {
         dev_err(dev, "failed to register misc device: %d\n", ret);
-        goto err_hte_disable;
+        goto err_fifo;
     }
 
     dev_info(dev,
-         "registered /dev/hte_clock0 for rising-edge HTE line %u\n",
-         priv->desc.attr.line_id);
+         "registered /dev/hte_clock0 GPIO pulse counter on IRQ %d\n",
+         priv->irq);
 
     return 0;
-
-err_hte_disable:
-    if (priv->hte_enabled)
-        hte_disable_ts(&priv->desc);
-
-err_hte_put:
-    hte_ts_put(&priv->desc);
 
 err_fifo:
     kfifo_free(&priv->fifo);
@@ -317,11 +253,6 @@ static int hte_clock_remove(struct platform_device *pdev)
     struct hte_clock_dev *priv = platform_get_drvdata(pdev);
 
     misc_deregister(&priv->miscdev);
-
-    if (priv->hte_enabled)
-        hte_disable_ts(&priv->desc);
-
-    hte_ts_put(&priv->desc);
 
     kfifo_free(&priv->fifo);
 
@@ -351,4 +282,4 @@ module_platform_driver(hte_clock_driver);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("custom");
-MODULE_DESCRIPTION("Custom rising-edge HTE GPIO external clock timestamp driver");
+MODULE_DESCRIPTION("GPIO rising-edge pulse counter with legacy HTE clock ABI");
